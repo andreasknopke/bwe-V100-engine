@@ -90,35 +90,114 @@ take the generic F16-copy attention path on Volta.
 ### Experimental: RidgeFill for Q4 (`UD-Q4_K_XL`) — default OFF
 
 RidgeFill is an **experimental, opt-in** option for the Q4 profile (`UD-Q4_K_XL`, 524288 ctx) to speed up
-long-prompt prefill (stock prefill drops to ~400–600 tok/s at large contexts on the V100). It is **off by
-default** in `bwe_run_muse.sh` / `bwe_run_muse_quality.sh`; enable it with
+long-prompt prefill (stock prefill drops from ~1,200 tok/s at short prompts to ~780 at 120K and ~600 at 250K
+on the V100). It is **off by default** in `bwe_run_muse.sh` / `bwe_run_muse_quality.sh`; enable it with
 `bwe_run_muse_ridgefill.sh` (or the `start.bat` profile `[E] BWE Muse RF`,
 `run_bwe_muse_ridgefill.bat`):
 
 ```bash
-./bwe_run_muse_ridgefill.sh        # Q4 + DFlash2 + RidgeFill, 524288 ctx, 4 slots, tail 20480, from 60K prompt tokens
+./bwe_run_muse_ridgefill.sh        # Q4 + DFlash2 + RidgeFill, 524288 ctx, 4 slots, S24, tail 20480, from 60K prompt tokens
 # manual equivalent:
-#   --ridgefill models/ridgefill-projector-muse-q5-kv-S16.gguf --ridgefill-mode speed
+#   --ridgefill models/ridgefill-projector-muse-q4-kv-S24.gguf --ridgefill-mode speed
 #   --ridgefill-tail 20480 --ridgefill-min-prompt 60000
+# environment: MUSE_RIDGEFILL=<projector>, MUSE_RF_TAIL=<exact tail>, MUSE_PORT
 ```
 
 - **Only from 60K:** the engine clamps `ridgefill_min_prompt` to **60000** for `muse-glimmer`; shorter prompts
   run exact. Speed mode only (`quality`/`quality+qattn` are refused for Muse).
-- **Projector:** `ridgefill-projector-muse-q5-kv-S16.gguf` (31 MB; 9 Q8_0 maps for the late global layers
-  19,23,…,51, predicting **K/V directly** — 512 values per layer — instead of the 6656-d hidden state;
-  split 16, fitted on 147,456 tokens; validation cos 0.835 / R² 0.587). Prebuilt in the release below.
-- **Quality (Top-1 agreement vs stock, `llama-ridgefill-score`):** 18K doc, tail 8192: **96.9 %**
-  (mean KL 0.0097); 33K doc, tail 8192: **94.9 %**; 61K doc, tail 20480: **95.1 %** (mean KL 0.0322).
-  The approximation is not exact — A/B check benchmark-critical runs or leave RidgeFill off.
-- **Prefill (Q5_K_XL, 262K, 1 slot, ub 2048; earlier tail-4096 sweep):** 41.6K tokens 1133 → 2705 tok/s
-  (2.39×), 83.3K 918 → 2617 (2.85×), 125K 704 → 2136 (3.04×), 250K ~400–500 → 1668 (3–4×). Q4 512K with
-  RidgeFill loads at 27.5 GiB start / 28.8 GiB under load.
+- **Projector (v2, direct K/V, fitted on Q4):** `ridgefill-projector-muse-q4-kv-S24.gguf` (**25.4 MB**; 7
+  Q8_0 maps for the late global layers 27,31,…,51, predicting **K/V directly** — 512 values per layer —
+  instead of the 6656-d hidden state; split 24; fitted on 434,176 rows captured from `UD-Q4_K_XL`, validation
+  on 47,104 held-out rows: mean cos 0.889, R² 0.663). The earlier Q5-fitted split-16 projector
+  (`...-q5-kv-S16.gguf`: cos 0.835, R² 0.587) stays available; split 28 (`...-q4-kv-S28.gguf`: cos 0.905,
+  R² 0.706) is included in the release. Fit tools: `tools/ridgefill/capture_muse_rf2.cpp` +
+  `tools/ridgefill/fit_muse_kv2.py`.
+- **Quality (all on `UD-Q4_K_XL`, exact reference `--mode off`, 512 post-prompt tokens, `llama-ridgefill-score`):**
+
+  | Config | 64K WikiText doc top-1 / mean KL | 122K WikiText doc top-1 / mean KL |
+  |---|---:|---:|
+  | RidgeFill **S24, tail 20480** (default) | **98.63 %** / **0.0087** | **96.29 %** / **0.0142** |
+  | RidgeFill S24, tail 8192 | 97.46 % / 0.0154 | 95.12 % / 0.0337 |
+  | RidgeFill S28, tail 8192 | 96.29 % / 0.0186 | 93.95 % / 0.0296 |
+  | RidgeFill S16, tail 8192 | 93.95 % / 0.0260 | 92.19 % / 0.0437 |
+  | RidgeFill S16, tail 20480 | 92.19 % / 0.0382 | — |
+  | *reference: UD-Q5_K_XL vs UD-Q4_K_XL (quantization gap)* | *95.51 % / 0.0294* | *95.51 % / 0.0258* |
+
+  The default S24/tail-20480 approximation error is **below the Q4↔Q5 quantization gap** on both documents
+  (mean KL and top-1), so for this checkpoint RidgeFill is "near-lossless" by that measure. The smaller
+  tails/splits remain slower-quality trade-offs for when more speed matters.
+- **Prefill speed (raw `/completion`, `UD-Q4_K_XL`, 524288 pool, 1 request):**
+
+  | Prompt | stock | S16 tail 4096 | S16 tail 8192 | S24 tail 8192 | **S24 tail 20480** |
+  |---:|---:|---:|---:|---:|---:|
+  | 116,790 tok | 788 tok/s (148 s) | 2148 (54 s, 2.72×) | 1974 (59 s, 2.51×) | 1468 (80 s, 1.86×) | **1310 (89 s, 1.66×)** |
+  | 242,427 tok | 596 tok/s (407 s) | 1738 (140 s, 2.92×) | 1657 (146 s, 2.78×) | 1190 (204 s, 2.00×) | — |
+
+  Earlier sweep at 262K with S16 tail 4096: 20.8K 2358 tok/s (1.94×), 41.7K 2705 (2.39×), 83.3K 2617
+  (2.85×), 125K 2136 (3.04×). Q4 512K with RidgeFill loads at 27.5 GiB start / 28.8 GiB under load.
 - **Follow-up prefills:** the shared RidgeFill cache-reuse fixes from the 27B path are in (`78bebea`,
   `a27a2cf`, `0eb1f47`). Tested on a 71K prompt: +7/+6-token follow-ups reused all 71,208 cached tokens
   (126–134 ms, "filling nothing"); a +10.7K-token append filled only `[71202, 73693)` and computed the rest
   exact — no sweep, no async/deferred job.
+- **Near-lossless / accuracy probes:** see below ("RidgeFill benchmark and quality assessment").
 - **Prebuilt release:** https://github.com/andreasknopke/bwe-V100-engine/releases/tag/build-2026-12-20-ridgefill
-  (`bwe-v100-linux-x64-cuda12.8-ridgefill.tar.gz` + `ridgefill-projector-muse-q5-kv-S16.gguf`).
+  (`bwe-v100-linux-x64-cuda12.8-ridgefill.tar.gz` + the projectors).
+
+### RidgeFill benchmark and quality assessment
+
+![prefill tok/s vs context](assets/muse-prefill-vs-context.png)
+
+Cold prompts, greedy, one request; WikiText-2 test corpus with one fact in the middle (the
+`volta-revival-dense` client protocol and the raw `/completion` probe for the RidgeFill configs; same card,
+stock clocks). `volta-revival-dense` keeps prefill flat with FMM-2 (approximate long-prompt attention past
+16,384 tokens, its README reports KLD 0.09 / 91 % same next token at 512K); BWE stock loses speed to the
+13 quadratic global-attention layers; RidgeFill flattens the curve with a much smaller error (mean KL 0.014
+at 122K, top-1 96.3 %). With S16 tail 4096 prefill is 2.7–2.9× faster than stock; the near-lossless S24 /
+tail 20480 setting still gives 1.66–2.0× at 120–250K.
+
+Same-protocol chat benchmark (identical `run_muse_glimmer_bench.py` client, cold prompts, WikiText-2,
+greedy, 256 output tokens):
+
+| Prompt | vrd 5.0.4 NVFP4 prefill / decode | BWE Q5 stock prefill / decode | BWE Q4 + RidgeFill S24 t20480 prefill / decode |
+|---|---:|---:|---:|
+| 2K | 1552 / 150.6 | 944 / 77.8 | (exact below 60K) |
+| 30K | 1767 / 84.7 | 1123 / 63.2 | (exact below 60K) |
+| 61K | 1698 / 84.3 (published) | — | 950 / 46.1 (58.3K prompt, exact) |
+| 121K | 1626 / 35.8 | 783 / 30.7 | 1345 / 40.2 |
+| 261K | 1425 / 37.3 | 512 / 23.9 | 623 / 27.8 |
+| 512K | 1408 / 39.1 | — (Q4 profile) | — |
+
+`volta-revival-dense` (built from source, `WaveCut/Muse-Glimmer-1.5-30B-NVFP4-NInfer-all`, its published
+flags: 1M ctx, INT8 KV, DFlash2 K=7, `--vision`) is faster on stock prefill at long context (its FMM-2) and
+roughly 2× faster on short-context decode (it runs the drafter and batched verify as single graphs, with
+INT8 KV and decode page screening); its README numbers (1530 MHz SM / 1107 MHz mem, 250 W) are ~10–20 %
+higher than measured here at stock clocks (SM ~1110–1380 MHz observed, 300 W, 877 MHz mem). Things to
+borrow from it: the batched session decode path and the shared-KV-pool/decode-share scheduler.
+
+![RidgeFill quality by split and tail](assets/muse-ridgefill-quality.png)
+
+Quality methodology: `llama-ridgefill-score` (same engine, `--mode off` reference) on WikiText-2 documents
+of 64,331 and 122,466 tokens, 512 scored targets, greedy; top-1 agreement and mean/median/p99 KL over the
+full vocabulary. The Q4↔Q5 gap is the KL between the two stock checkpoints on the same documents (a proxy
+for what quantization itself costs).
+
+**Exact-copy / needle probes** (greedy chat, three random registry tags plus one Python identifier planted at
+10–55 % of a 64K or 125K WikiText prompt, 3 runs each; "hit" = the exact string appears in the answer):
+
+| Setup | Tags hit (64K / 125K) | Identifier hit (64K / 125K) |
+|---|---:|---:|
+| Stock `UD-Q4_K_XL` | 9/9 / 9/9 | 3/3 / 3/3 |
+| RidgeFill S24 tail 20480 — facts in the **filled prefix** | 4/9 / 3/9 | 0/3 / 1/3 |
+| RidgeFill S28 tail 20480 — facts in the filled prefix | 5/6 (64K; 2 runs) | 0/2 |
+| RidgeFill S24 tail 20480 — facts inside the **exact tail** (80–91 % of the doc) | 6/6 (2 runs) | 2/2 |
+
+So the linear K/V projector keeps ordinary next-token quality near-lossless and **exact retrieval from the
+exact tail is unaffected**, but **exact copying of rare strings buried deep in the filled prefix is not
+preserved** — the model returns tags with the last character(s) wrong or drops the identifier suffix (the same
+failure mode the RidgeFill paper reports for its fit). For retrieval/code questions where the target fact can
+sit anywhere in a >60K prompt, either keep the material within the last ~20K tokens (the exact tail) or run
+the stock profile (`[M]`). The next lever is selective exact rows for digit/identifier tokens (the paper's
+quality mode, which Muse does not support yet) with an SWA-halo fill; see issue #1.
 
 ### Volta HMMA prompt attention for Muse (D=128, GQA 16)
 

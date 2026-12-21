@@ -100,7 +100,7 @@ on the V100). It is **off by default** in `bwe_run_muse.sh` / `bwe_run_muse_qual
 # manual equivalent:
 #   --ridgefill models/ridgefill-projector-muse-q4-kv-S24.gguf --ridgefill-mode speed
 #   --ridgefill-tail 20480 --ridgefill-min-prompt 60000
-# environment: MUSE_RIDGEFILL=<projector>, MUSE_RF_TAIL=<exact tail>, MUSE_PORT
+# environment: BWE_RIDGEFILL_PROJECTOR=<projector>, BWE_RIDGEFILL_TAIL=<exact tail>, BWE_PORT
 ```
 
 - **Only from 60K:** the engine clamps `ridgefill_min_prompt` to **60000** for `muse-glimmer`; shorter prompts
